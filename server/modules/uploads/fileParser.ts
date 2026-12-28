@@ -569,7 +569,7 @@ export async function inspectUploadedFile(filename: string, buffer: Buffer): Pro
     totalRows += nonEmptyAfterHeader;
 
     sheets.push({
-      sheetIndex,
+      sheetIndex: sheets.length,
       sheetName,
       rowCount: nonEmptyAfterHeader,
       physicalRowCount: range.e.r + 1,

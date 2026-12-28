@@ -55,20 +55,68 @@ async function parseErrorResponse(res: Response, fallbackPrefix: string): Promis
   };
 }
 
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(err.message);
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  allowRetry: boolean
+): Promise<Response> {
+  try {
+    const res = await fetch(url, init);
+    if (allowRetry && [502, 503, 504].includes(res.status)) {
+      await new Promise((r) => setTimeout(r, 600));
+      return await fetch(url, init);
+    }
+    return res;
+  } catch (err) {
+    if (allowRetry && isTransientNetworkError(err)) {
+      await new Promise((r) => setTimeout(r, 650));
+      try {
+        return await fetch(url, init);
+      } catch (retryErr) {
+        throw new ApiError(
+          0,
+          'NETWORK_ERROR',
+          retryErr instanceof Error && retryErr.message !== 'Failed to fetch'
+            ? retryErr.message
+            : 'Unable to reach the server. Check your internet connection or try uploading a smaller file (under 4.5 MB on serverless hosting).'
+        );
+      }
+    }
+    if (isTransientNetworkError(err)) {
+      throw new ApiError(
+        0,
+        'NETWORK_ERROR',
+        'Connection interrupted while communicating with the server. Please retry — larger files over 4.5 MB may exceed serverless upload limits.'
+      );
+    }
+    throw err;
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit & { skipAutoRefresh?: boolean } = {}
 ): Promise<T> {
   const { skipAutoRefresh: _ignored, headers, ...rest } = options;
   const isFormData = rest.body instanceof FormData;
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    ...rest,
-    credentials: 'include',
-    headers: {
-      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
-      ...(headers || {}),
+  const method = (rest.method || 'GET').toUpperCase();
+  const res = await fetchWithRetry(
+    `${API_BASE_URL}${path}`,
+    {
+      ...rest,
+      credentials: 'include',
+      headers: {
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+        ...(headers || {}),
+      },
     },
-  });
+    method === 'GET' && !isFormData
+  );
 
   if (!res.ok) {
     const parsed = await parseErrorResponse(res, 'Request failed');

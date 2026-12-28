@@ -182,6 +182,104 @@ export function createSettingsRouter() {
     }
   });
 
+  router.get('/db-status', requirePermission('view'), async (_req, res, next) => {
+    try {
+      const db = getDb();
+      const tableNames = [
+        'uploads',
+        'upload_sheets',
+        'raw_records',
+        'clean_records',
+        'source_rows',
+        'exports',
+        'mapping_templates',
+        'category_rules',
+        'geo_dictionaries',
+        'duplicate_groups',
+        'audit_logs',
+        'settings',
+        'users',
+      ];
+      const counts: Record<string, number> = {};
+      for (const table of tableNames) {
+        try {
+          const whereClause = table === 'uploads' || table === 'clean_records' ? ' WHERE deleted_at IS NULL' : '';
+          const r = await db.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM ${table}${whereClause}`);
+          counts[table] = Number(r.rows[0]?.cnt || 0);
+        } catch {
+          counts[table] = 0;
+        }
+      }
+      res.json({
+        engineLabel: db.engineLabel,
+        isExternalPostgres: db.isExternalPostgres,
+        storageDriver: getStorageAdapter().driverName,
+        isVercel: env.isVercel,
+        ephemeralWarning: env.isVercel && !db.isExternalPostgres,
+        counts,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/sync-snapshot', requirePermission('view'), async (_req, res, next) => {
+    try {
+      const db = getDb();
+      const [templatesRes, rulesRes, dictRes, exportsRes, settingsRes, auditRes] = await Promise.all([
+        db.query(
+          `SELECT id, name, description, header_signature, mappings, created_at, updated_at
+           FROM mapping_templates
+           ORDER BY updated_at DESC
+           LIMIT 200`
+        ),
+        db.query(
+          `SELECT id, name, priority, category_type, category_value, conditions, is_active, created_at, updated_at
+           FROM category_rules
+           ORDER BY priority ASC, updated_at DESC
+           LIMIT 200`
+        ),
+        db.query(
+          `SELECT id, upload_id, level, parent_area, alias_label, canonical_label, group_type, is_approved, created_at
+           FROM geo_dictionaries
+           ORDER BY created_at DESC
+           LIMIT 500`
+        ),
+        db.query(
+          `SELECT id, format, export_mode, is_zip, progress, filename, split_by, status, row_count,
+                  file_size_bytes, error_message, filters, created_at, completed_at
+           FROM exports
+           ORDER BY created_at DESC
+           LIMIT 200`
+        ),
+        db.query(
+          `SELECT key, value, description, updated_at
+           FROM settings
+           WHERE key NOT LIKE 'auth.%'
+           ORDER BY key ASC
+           LIMIT 100`
+        ),
+        db.query(
+          `SELECT id, actor_role, action, resource_type, resource_id, metadata, created_at
+           FROM audit_logs
+           ORDER BY created_at DESC
+           LIMIT 100`
+        ),
+      ]);
+
+      res.json({
+        mappingTemplates: templatesRes.rows,
+        categoryRules: rulesRes.rows,
+        geoDictionaries: dictRes.rows,
+        exports: exportsRes.rows,
+        settings: settingsRes.rows,
+        auditLogs: auditRes.rows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/retention/purge', requireSuperAdmin, validateBody(PurgeSchema), async (req: AuthenticatedRequest, res, next) => {
     try {
       const summary = await settingsService.purgeExpiredData(req.body.dryRun);

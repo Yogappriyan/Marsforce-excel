@@ -31,12 +31,23 @@ import {
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useFirebase } from '../../contexts/FirebaseContext.tsx';
 import {
+  backupCleanRecordsToFirestore,
+  backupUploadFromBrowserFile,
   backupUploadToFirestore,
+  fetchFirestoreCollectionCounts,
   restoreUploadFromFirestore,
   setVaultUploadArchived,
   subscribeToVaultUploads,
+  syncAllDatabaseDataToFirestore,
+  syncWorkspaceSnapshotToFirestore,
+  type FirestoreCollectionCounts,
   type VaultUploadRecord,
 } from '../../services/firestoreVault.ts';
+import {
+  getUploadFromLocalCache,
+  removeUploadFromLocalCache,
+  saveUploadToLocalCache,
+} from '../../services/localUploadCache.ts';
 import type {
   ColumnMappingItem,
   GeoUploadSummaryDTO,
@@ -129,6 +140,7 @@ export function UploadWorkspace({
 
   // Cloud Firestore Vault state
   const [vaultUploads, setVaultUploads] = useState<VaultUploadRecord[]>([]);
+  const [firestoreCounts, setFirestoreCounts] = useState<FirestoreCollectionCounts | null>(null);
   const [vaultSyncStatus, setVaultSyncStatus] = useState<string | null>(null);
   const [vaultSyncWarning, setVaultSyncWarning] = useState<string | null>(null);
   const [syncingUploadId, setSyncingUploadId] = useState<string | null>(null);
@@ -140,16 +152,35 @@ export function UploadWorkspace({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [recentlyDeletedUpload, setRecentlyDeletedUpload] = useState<{ id: string; name: string } | null>(null);
 
-  const loadUploadsAndTemplates = useCallback(async () => {
+  const refreshFirestoreCounts = useCallback(async (uid: string) => {
+    try {
+      const counts = await fetchFirestoreCollectionCounts(uid);
+      setFirestoreCounts(counts);
+    } catch {
+      // Non-blocking UI count refresh
+    }
+  }, []);
+
+  const loadUploadsAndTemplates = useCallback(async (preserveUpload?: UploadDTO | null) => {
     setLoadingList(true);
     try {
       const [uRes, tRes] = await Promise.all([
         apiRequest<{ items: UploadDTO[] }>('/api/v1/uploads?pageSize=25'),
         apiRequest<{ items: MappingTemplateDTO[] }>('/api/v1/templates'),
       ]);
-      setUploads(uRes.items);
+      const merged = [...uRes.items];
+      const keep = preserveUpload || null;
+      if (keep && !merged.some((u) => u.id === keep.id)) {
+        merged.unshift(keep);
+      }
+      setUploads(merged);
       setTemplates(tRes.items);
     } catch (err) {
+      if (preserveUpload) {
+        setUploads((prev) =>
+          prev.some((u) => u.id === preserveUpload.id) ? prev : [preserveUpload, ...prev]
+        );
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load uploads');
     } finally {
       setLoadingList(false);
@@ -163,15 +194,17 @@ export function UploadWorkspace({
   useEffect(() => {
     if (!isVaultConnected || !firebaseUser?.uid) {
       setVaultUploads([]);
+      setFirestoreCounts(null);
       return;
     }
     const unsub = subscribeToVaultUploads(
       firebaseUser.uid,
       (records) => setVaultUploads(records),
-      (err) => setErrorMsg(err.message)
+      (err) => setVaultSyncWarning(err.message)
     );
+    void refreshFirestoreCounts(firebaseUser.uid);
     return () => unsub();
-  }, [isVaultConnected, firebaseUser?.uid]);
+  }, [isVaultConnected, firebaseUser?.uid, refreshFirestoreCounts]);
 
   const loadAreaSummary = useCallback(async (uploadId: string) => {
     setLoadingAreas(true);
@@ -209,6 +242,104 @@ export function UploadWorkspace({
     [useAiMapping]
   );
 
+  const vaultByUploadId = useMemo(
+    () => new Map(vaultUploads.map((v) => [v.uploadId, v])),
+    [vaultUploads]
+  );
+
+  const hydrateWorkspaceState = useCallback(
+    (
+      upload: UploadDTO,
+      uploadSheets: UploadSheetDTO[],
+      autoMappings?: ColumnMappingItem[]
+    ): UploadSheetDTO | null => {
+      setSelectedUpload(upload);
+      setSheets(uploadSheets);
+      const primary =
+        uploadSheets.find((s) => s.is_selected) ||
+        uploadSheets.find((s) => s.row_count > 0) ||
+        uploadSheets[0] ||
+        null;
+      setActiveSheet(primary);
+      if (primary) {
+        setSelectedCols(primary.selected_columns?.length ? primary.selected_columns : primary.headers);
+        setIncludeHiddenRows(primary.include_hidden_rows ?? true);
+      } else {
+        setSelectedCols([]);
+      }
+      if (autoMappings && autoMappings.length > 0) {
+        setMappings(autoMappings);
+      } else if (primary) {
+        setMappings(
+          primary.headers.map((col, idx) => ({
+            sourceColumn: col,
+            sourceIndex: idx,
+            targetField: 'custom',
+            customFieldKey: col,
+            detectionSource: 'RULE',
+            confidence: 0.7,
+          }))
+        );
+      } else {
+        setMappings([]);
+      }
+      setUploads((prev) => [upload, ...prev.filter((u) => u.id !== upload.id)]);
+      return primary;
+    },
+    []
+  );
+
+  const rehydrateUploadToBackend = useCallback(
+    async (
+      uploadId: string
+    ): Promise<{
+      upload: UploadDTO;
+      sheets: UploadSheetDTO[];
+      autoMappings?: ColumnMappingItem[];
+      rehydrated: boolean;
+    } | null> => {
+      // 1) Try restoring seamlessly from local browser IndexedDB cache
+      const cached = await getUploadFromLocalCache(uploadId);
+      if (cached?.fileBlob) {
+        const restoredFile = new File([cached.fileBlob], cached.fileName, {
+          type: cached.mimeType || 'application/octet-stream',
+        });
+        const form = new FormData();
+        form.append('file', restoredFile);
+        form.append('overrideDuplicate', 'true');
+        const reRes = await apiRequest<{
+          upload: UploadDTO;
+          sheets: UploadSheetDTO[];
+          autoMappings?: ColumnMappingItem[];
+        }>('/api/v1/uploads', {
+          method: 'POST',
+          body: form,
+        });
+        await saveUploadToLocalCache({
+          upload: reRes.upload,
+          sheets: reRes.sheets,
+          autoMappings: reRes.autoMappings,
+          file: restoredFile,
+        });
+        return { ...reRes, rehydrated: true };
+      }
+
+      // 2) Try restoring from Google Cloud Firestore Backup Vault
+      const vaultRec = vaultByUploadId.get(uploadId);
+      if (isVaultConnected && firebaseUser?.uid && vaultRec) {
+        const restored = (await restoreUploadFromFirestore(firebaseUser.uid, vaultRec.id)) as {
+          upload: UploadDTO;
+          sheets: UploadSheetDTO[];
+          autoMappings?: ColumnMappingItem[];
+        };
+        return { ...restored, rehydrated: true };
+      }
+
+      return null;
+    },
+    [firebaseUser?.uid, isVaultConnected, vaultByUploadId]
+  );
+
   const openUploadDetail = useCallback(
     async (uploadId: string) => {
       setErrorMsg(null);
@@ -219,13 +350,8 @@ export function UploadWorkspace({
           sheets: UploadSheetDTO[];
           jobs: JobDTO[];
         }>(`/api/v1/uploads/${uploadId}`);
-        setSelectedUpload(detail.upload);
-        setSheets(detail.sheets);
-        const primary = detail.sheets.find((s) => s.is_selected) || detail.sheets[0] || null;
-        setActiveSheet(primary);
+        const primary = hydrateWorkspaceState(detail.upload, detail.sheets);
         if (primary) {
-          setSelectedCols(primary.selected_columns?.length ? primary.selected_columns : primary.headers);
-          setIncludeHiddenRows(primary.include_hidden_rows ?? true);
           await detectMappingsForSheet(detail.upload.id, primary);
         }
         const latestJob =
@@ -246,10 +372,44 @@ export function UploadWorkspace({
           setAreaSummary(null);
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          try {
+            const restored = await rehydrateUploadToBackend(uploadId);
+            if (restored) {
+              const primary = hydrateWorkspaceState(
+                restored.upload,
+                restored.sheets,
+                restored.autoMappings
+              );
+              setActiveJob(null);
+              setJobProgress(0);
+              setAreaSummary(null);
+              setStatusMsg(
+                `Restored "${restored.upload.original_filename}" automatically into backend storage. Ready to process.`
+              );
+              if (primary && (!restored.autoMappings || restored.autoMappings.length === 0)) {
+                await detectMappingsForSheet(restored.upload.id, primary);
+              }
+              return;
+            }
+          } catch {
+            // Fall through to cached metadata preview
+          }
+          const cached = await getUploadFromLocalCache(uploadId);
+          if (cached) {
+            hydrateWorkspaceState(cached.upload, cached.sheets, cached.autoMappings);
+            setActiveJob(null);
+            setAreaSummary(null);
+            setVaultSyncWarning(
+              'Loaded workbook metadata from local recovery cache. Re-upload the file if processing is unavailable.'
+            );
+            return;
+          }
+        }
         setErrorMsg(err instanceof Error ? err.message : 'Unable to open upload details');
       }
     },
-    [detectMappingsForSheet, loadAreaSummary]
+    [detectMappingsForSheet, hydrateWorkspaceState, loadAreaSummary, rehydrateUploadToBackend]
   );
 
   // Live authenticated SSE progress subscription with polling fallback while job is queued/running
@@ -295,6 +455,25 @@ export function UploadWorkspace({
               } else if (r.upload.status === 'PROCESSED') {
                 setStatusMsg('Data structured and grouped by Area. Your Excel downloads are ready below.');
                 await loadAreaSummary(uploadId);
+                if (isVaultConnected && firebaseUser?.uid) {
+                  void (async () => {
+                    try {
+                      await backupCleanRecordsToFirestore(firebaseUser.uid, uploadId, (msg) =>
+                        setVaultSyncStatus(msg)
+                      );
+                      await syncWorkspaceSnapshotToFirestore(firebaseUser.uid);
+                      await refreshFirestoreCounts(firebaseUser.uid);
+                    } catch (syncErr) {
+                      setVaultSyncWarning(
+                        `Processed locally, but Firestore structured-record sync needs retry: ${
+                          syncErr instanceof Error ? syncErr.message : 'Sync error'
+                        }`
+                      );
+                    } finally {
+                      setVaultSyncStatus(null);
+                    }
+                  })();
+                }
               }
             })
             .catch(() => {});
@@ -368,7 +547,16 @@ export function UploadWorkspace({
       controller.abort();
       if (pollTimer) clearInterval(pollTimer);
     };
-  }, [activeJob?.id, activeJob?.status, loadAreaSummary, loadUploadsAndTemplates, selectedUpload?.id]);
+  }, [
+    activeJob?.id,
+    activeJob?.status,
+    firebaseUser?.uid,
+    isVaultConnected,
+    loadAreaSummary,
+    loadUploadsAndTemplates,
+    refreshFirestoreCounts,
+    selectedUpload?.id,
+  ]);
 
   const performUpload = async (file: File, overrideDuplicate = false) => {
     setErrorMsg(null);
@@ -381,9 +569,30 @@ export function UploadWorkspace({
       form.append('file', file);
       if (overrideDuplicate) form.append('overrideDuplicate', 'true');
 
-      const res = await apiRequest<{ upload: UploadDTO; sheets: UploadSheetDTO[] }>('/api/v1/uploads', {
+      const res = await apiRequest<{
+        upload: UploadDTO;
+        sheets: UploadSheetDTO[];
+        autoMappings?: ColumnMappingItem[];
+      }>('/api/v1/uploads', {
         method: 'POST',
         body: form,
+      });
+
+      // Hydrate UI immediately from the POST response so serverless container hops
+      // never cause a false "Upload not found." error on an immediate GET.
+      hydrateWorkspaceState(res.upload, res.sheets, res.autoMappings);
+      setActiveJob(null);
+      setJobProgress(0);
+      setAreaSummary(null);
+      setSuggestedTemplate(null);
+      setAiWarning(null);
+
+      // Persist file in browser IndexedDB for seamless recovery across restarts/cold starts
+      void saveUploadToLocalCache({
+        upload: res.upload,
+        sheets: res.sheets,
+        autoMappings: res.autoMappings,
+        file,
       });
 
       let backupNote = '';
@@ -391,7 +600,22 @@ export function UploadWorkspace({
       if (isVaultConnected && firebaseUser?.uid) {
         try {
           setSyncingUploadId(res.upload.id);
-          await backupUploadToFirestore(firebaseUser.uid, res.upload.id, (msg) => setVaultSyncStatus(msg));
+          try {
+            await backupUploadFromBrowserFile(
+              firebaseUser.uid,
+              res.upload,
+              res.sheets,
+              file,
+              (msg) => setVaultSyncStatus(msg)
+            );
+          } catch {
+            await backupUploadToFirestore(firebaseUser.uid, res.upload.id, (msg) =>
+              setVaultSyncStatus(msg)
+            );
+          }
+          void syncWorkspaceSnapshotToFirestore(firebaseUser.uid)
+            .then(() => refreshFirestoreCounts(firebaseUser.uid))
+            .catch(() => {});
           backupNote = ' and backed up to Google Cloud Firestore';
         } catch (vaultErr) {
           setVaultSyncWarning(
@@ -408,8 +632,7 @@ export function UploadWorkspace({
       setStatusMsg(
         `Saved "${res.upload.original_filename}" (${res.upload.total_rows.toLocaleString()} rows) in backend storage${backupNote}. Review detected fields or click Process & Group by Area.`
       );
-      await loadUploadsAndTemplates();
-      await openUploadDetail(res.upload.id);
+      await loadUploadsAndTemplates(res.upload);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const details = Array.isArray(err.details) ? (err.details[0] as any) : null;
@@ -441,39 +664,49 @@ export function UploadWorkspace({
     setErrorMsg(null);
     setStatusMsg(null);
     setStartingProcess(true);
-    try {
+
+    const runSequence = async (
+      targetUpload: UploadDTO,
+      targetSheet: UploadSheetDTO,
+      targetSheets: UploadSheetDTO[],
+      targetMappings: ColumnMappingItem[],
+      targetCols: string[]
+    ) => {
       const effectiveMappings: ColumnMappingItem[] =
-        mappings.length > 0
-          ? mappings
-          : activeSheet.headers.map((col, idx) => ({
+        targetMappings.length > 0
+          ? targetMappings
+          : targetSheet.headers.map((col, idx) => ({
               sourceColumn: col,
               sourceIndex: idx,
-              targetField: selectedCols.includes(col) ? 'custom' : 'ignore',
+              targetField: targetCols.includes(col) ? 'custom' : 'ignore',
               customFieldKey: col,
               detectionSource: 'RULE',
               confidence: 0.7,
             }));
 
-      await apiRequest(`/api/v1/uploads/${selectedUpload.id}/sheets/${activeSheet.id}/select`, {
+      await apiRequest(`/api/v1/uploads/${targetUpload.id}/sheets/${targetSheet.id}/select`, {
         method: 'POST',
-        body: JSON.stringify({ selectedColumns: selectedCols }),
+        body: JSON.stringify({ selectedColumns: targetCols }),
       });
 
-      await apiRequest(`/api/v1/processing/uploads/${selectedUpload.id}/sheets/${activeSheet.id}/mapping`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          mappings: effectiveMappings.map((m) => ({
-            ...m,
-            targetField: selectedCols.includes(m.sourceColumn) ? m.targetField : 'ignore',
-          })),
-          saveAsTemplateName: templateName.trim() || undefined,
-        }),
-      });
+      await apiRequest(
+        `/api/v1/processing/uploads/${targetUpload.id}/sheets/${targetSheet.id}/mapping`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            mappings: effectiveMappings.map((m) => ({
+              ...m,
+              targetField: targetCols.includes(m.sourceColumn) ? m.targetField : 'ignore',
+            })),
+            saveAsTemplateName: templateName.trim() || undefined,
+          }),
+        }
+      );
 
-      const nonEmptySheetsCount = sheets.filter((s) => s.row_count > 0).length;
+      const nonEmptySheetsCount = targetSheets.filter((s) => s.row_count > 0).length;
       const shouldProcessAll = nonEmptySheetsCount > 1 && processAllSheets;
       const jobRes = await apiRequest<{ job: JobDTO; jobs?: JobDTO[] }>(
-        `/api/v1/processing/uploads/${selectedUpload.id}/sheets/${activeSheet.id}/start`,
+        `/api/v1/processing/uploads/${targetUpload.id}/sheets/${targetSheet.id}/start`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -494,8 +727,38 @@ export function UploadWorkspace({
           ? `Processing ${nonEmptySheetsCount} worksheets and grouping all customers by Area...`
           : 'Processing spreadsheet and grouping customers by Area...'
       );
-      await loadUploadsAndTemplates();
+      await loadUploadsAndTemplates(targetUpload);
+    };
+
+    try {
+      await runSequence(selectedUpload, activeSheet, sheets, mappings, selectedCols);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        try {
+          const restored = await rehydrateUploadToBackend(selectedUpload.id);
+          if (restored) {
+            const matchedSheet =
+              restored.sheets.find((s) => s.sheet_name === activeSheet.sheet_name) ||
+              restored.sheets.find((s) => s.is_selected) ||
+              restored.sheets[0];
+            if (matchedSheet) {
+              hydrateWorkspaceState(restored.upload, restored.sheets, restored.autoMappings);
+              const nextCols = selectedCols.filter((c) => matchedSheet.headers.includes(c));
+              const finalCols = nextCols.length > 0 ? nextCols : matchedSheet.headers;
+              await runSequence(
+                restored.upload,
+                matchedSheet,
+                restored.sheets,
+                restored.autoMappings?.length ? restored.autoMappings : mappings,
+                finalCols
+              );
+              return;
+            }
+          }
+        } catch {
+          // Fall through to original error message
+        }
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to start processing');
     } finally {
       setStartingProcess(false);
@@ -569,6 +832,7 @@ export function UploadWorkspace({
     setErrorMsg(null);
     try {
       await apiRequest(`/api/v1/uploads/${u.id}`, { method: 'DELETE' });
+      void removeUploadFromLocalCache(u.id);
       setConfirmDeleteId(null);
       setRecentlyDeletedUpload({ id: u.id, name: u.original_filename });
       if (selectedUpload?.id === u.id) {
@@ -600,8 +864,17 @@ export function UploadWorkspace({
     setSyncingUploadId(uploadId);
     try {
       const res = await backupUploadToFirestore(firebaseUser.uid, uploadId, (msg) => setVaultSyncStatus(msg));
+      const targetUpload = uploads.find((u) => u.id === uploadId);
+      let cleanNote = '';
+      if (targetUpload?.status === 'PROCESSED') {
+        const cleanCount = await backupCleanRecordsToFirestore(firebaseUser.uid, uploadId, (msg) =>
+          setVaultSyncStatus(msg)
+        );
+        if (cleanCount > 0) cleanNote = `, ${cleanCount.toLocaleString()} structured records`;
+      }
+      await refreshFirestoreCounts(firebaseUser.uid);
       setStatusMsg(
-        `Backed up to Cloud Firestore Vault (${res.sheetCount} sheet${res.sheetCount === 1 ? '' : 's'}, ${res.chunkCount} row chunks${
+        `Backed up to Cloud Firestore Vault (${res.sheetCount} sheet${res.sheetCount === 1 ? '' : 's'}, ${res.chunkCount} row chunks${cleanNote}${
           res.checksumVerified ? ', SHA-256 verified' : ''
         }).`
       );
@@ -613,11 +886,6 @@ export function UploadWorkspace({
     }
   };
 
-  const vaultByUploadId = useMemo(
-    () => new Map(vaultUploads.map((v) => [v.uploadId, v])),
-    [vaultUploads]
-  );
-
   const unbackedUploads = useMemo(
     () => uploads.filter((u) => !vaultByUploadId.has(u.id)),
     [uploads, vaultByUploadId]
@@ -628,21 +896,21 @@ export function UploadWorkspace({
     [vaultUploads, showArchivedVault]
   );
 
-  const handleBackupAllToFirestore = async () => {
-    if (!firebaseUser?.uid || unbackedUploads.length === 0) return;
+  const handleSyncAllDataToFirestore = async () => {
+    if (!firebaseUser?.uid) return;
     setErrorMsg(null);
+    setVaultSyncWarning(null);
     setSyncingAllVault(true);
-    let synced = 0;
     try {
-      for (const u of unbackedUploads) {
-        setSyncingUploadId(u.id);
-        setVaultSyncStatus(`Syncing ${u.original_filename} (${synced + 1}/${unbackedUploads.length})...`);
-        await backupUploadToFirestore(firebaseUser.uid, u.id);
-        synced++;
-      }
-      setStatusMsg(`Synced ${synced} Excel/CSV upload${synced === 1 ? '' : 's'} to Cloud Firestore Vault.`);
+      const summary = await syncAllDatabaseDataToFirestore(firebaseUser.uid, uploads, (msg) =>
+        setVaultSyncStatus(msg)
+      );
+      await refreshFirestoreCounts(firebaseUser.uid);
+      setStatusMsg(
+        `Full Firestore sync complete: ${summary.uploadsSynced} upload(s), ${summary.cleanRecordsSynced.toLocaleString()} structured records, ${summary.exportsSynced} exports, ${summary.templatesSynced} templates, ${summary.rulesSynced} rules, ${summary.dictionariesSynced} geo dictionaries, ${summary.settingsSynced} settings, ${summary.auditLogsSynced} audit logs.`
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Batch Firestore backup failed');
+      setErrorMsg(err instanceof Error ? err.message : 'Full Firestore sync failed');
     } finally {
       setSyncingUploadId(null);
       setSyncingAllVault(false);
@@ -1438,19 +1706,19 @@ export function UploadWorkspace({
                   <Cloud className="w-3.5 h-3.5 text-emerald-600" />
                   {firebaseUser?.email}
                 </span>
-                {unbackedUploads.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={syncingAllVault}
-                    onClick={() => void handleBackupAllToFirestore()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white cursor-pointer disabled:opacity-50"
-                  >
-                    <CloudUpload className="w-3.5 h-3.5" />
-                    {syncingAllVault
-                      ? 'Syncing...'
-                      : `Back Up ${unbackedUploads.length} Backend File${unbackedUploads.length === 1 ? '' : 's'}`}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={syncingAllVault}
+                  onClick={() => void handleSyncAllDataToFirestore()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white cursor-pointer disabled:opacity-50"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {syncingAllVault
+                    ? 'Syncing All...'
+                    : unbackedUploads.length > 0
+                      ? `Sync All Data (${unbackedUploads.length} New)`
+                      : 'Sync All Data to Firestore'}
+                </button>
                 <button
                   type="button"
                   onClick={() => void disconnectGoogleBackup()}
@@ -1508,9 +1776,30 @@ export function UploadWorkspace({
 
         {isVaultConnected && (
           <div className="p-4 space-y-3">
+            {firestoreCounts && (
+              <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-800 text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">Firestore Collections:</span>
+                {[
+                  ['Uploads', firestoreCounts.uploads],
+                  ['Exports', firestoreCounts.exports],
+                  ['Templates', firestoreCounts.mappingTemplates],
+                  ['Rules', firestoreCounts.categoryRules],
+                  ['Geo Dictionaries', firestoreCounts.geoDictionaries],
+                  ['Settings', firestoreCounts.settings],
+                  ['Audit Logs', firestoreCounts.auditLogs],
+                ].map(([label, val]) => (
+                  <span
+                    key={String(label)}
+                    className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  >
+                    {label}: <strong>{Number(val).toLocaleString()}</strong>
+                  </span>
+                ))}
+              </div>
+            )}
             {vaultUploads.length === 0 ? (
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Connected. Every new Excel or CSV uploaded automatically saves to Cloud Firestore Vault, or click &ldquo;Back Up&rdquo; on any backend file below.
+                Connected. Every new Excel or CSV uploaded automatically saves to Cloud Firestore Vault, or click &ldquo;Sync All Data to Firestore&rdquo; to mirror all workspace databases.
               </div>
             ) : (
               <>

@@ -290,6 +290,141 @@
         }
       },
       "required": ["uid", "createdAt"]
+    },
+    "CleanRecordChunk": {
+      "title": "CleanRecordChunk",
+      "description": "Chunk of up to 60 processed and geo-classified customer records under an upload.",
+      "type": "object",
+      "properties": {
+        "uploadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chunkIndex": { "type": "integer" },
+        "recordCount": { "type": "integer" },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 128 },
+              "rowNumber": { "type": "integer" },
+              "area": { "type": "string", "maxLength": 160 },
+              "streetGroup": { "type": "string", "maxLength": 200 },
+              "fullName": { "type": "string", "maxLength": 200 },
+              "phoneDisplay": { "type": "string", "maxLength": 64 },
+              "consumerId": { "type": "string", "maxLength": 80 },
+              "city": { "type": "string", "maxLength": 120 },
+              "pinCode": { "type": "string", "maxLength": 20 },
+              "status": { "type": "string", "maxLength": 40 },
+              "confidence": { "type": "number" }
+            },
+            "required": ["id", "rowNumber", "status"]
+          }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uploadId", "ownerUid", "chunkIndex", "recordCount", "records", "createdAt", "updatedAt"]
+    },
+    "ExportRecord": {
+      "title": "ExportRecord",
+      "description": "Metadata for every generated Excel, Route-Optimized XLSX, ZIP, or CSV export.",
+      "type": "object",
+      "properties": {
+        "exportId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uploadId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "exportMode": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "format": { "type": "string", "enum": ["XLSX", "CSV", "ZIP"] },
+        "status": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "rowCount": { "type": "integer" },
+        "fileSizeBytes": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["exportId", "ownerUid", "uploadId", "filename", "exportMode", "format", "status", "rowCount", "fileSizeBytes", "createdAt", "updatedAt"]
+    },
+    "MappingTemplateRecord": {
+      "title": "MappingTemplateRecord",
+      "description": "Saved spreadsheet column mapping template.",
+      "type": "object",
+      "properties": {
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "minLength": 0, "maxLength": 400 },
+        "headerSignature": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "mappingsJson": { "type": "string", "minLength": 2, "maxLength": 32000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["templateId", "ownerUid", "name", "description", "headerSignature", "mappingsJson", "createdAt", "updatedAt"]
+    },
+    "CategoryRuleRecord": {
+      "title": "CategoryRuleRecord",
+      "description": "Custom categorization rule definition.",
+      "type": "object",
+      "properties": {
+        "ruleId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "priority": { "type": "integer" },
+        "categoryType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "categoryValue": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "conditionsJson": { "type": "string", "minLength": 2, "maxLength": 16000 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ruleId", "ownerUid", "name", "priority", "categoryType", "categoryValue", "conditionsJson", "isActive", "createdAt", "updatedAt"]
+    },
+    "GeoDictionaryRecord": {
+      "title": "GeoDictionaryRecord",
+      "description": "User-approved Area and Street alias mapping entry.",
+      "type": "object",
+      "properties": {
+        "dictId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uploadId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "level": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "parentArea": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "aliasLabel": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "canonicalLabel": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "groupType": { "type": "string", "minLength": 0, "maxLength": 60 },
+        "isApproved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dictId", "ownerUid", "uploadId", "level", "parentArea", "aliasLabel", "canonicalLabel", "groupType", "isApproved", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettingRecord": {
+      "title": "WorkspaceSettingRecord",
+      "description": "Non-secret workspace setting synchronized to Firestore.",
+      "type": "object",
+      "properties": {
+        "settingKey": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "valueJson": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "description": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingKey", "ownerUid", "valueJson", "description", "updatedAt"]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Immutable workspace audit log entry (PII redacted).",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorRole": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "resourceType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "resourceId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "metadataJson": { "type": "string", "minLength": 2, "maxLength": 8000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "ownerUid", "actorRole", "action", "resourceType", "resourceId", "metadataJson", "createdAt"]
     }
   },
   "firestore": {
@@ -312,6 +447,34 @@
     "/uploads/{uploadId}/rowChunks/{chunkId}": {
       "schema": { "$ref": "#/entities/ExcelRowChunk" },
       "description": "Immutable native row chunks (max 80 rows per doc) under a backed-up upload."
+    },
+    "/uploads/{uploadId}/cleanRecordChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CleanRecordChunk" },
+      "description": "Processed and geo-classified customer records chunked (max 60 records per doc) under an upload."
+    },
+    "/exports/{exportId}": {
+      "schema": { "$ref": "#/entities/ExportRecord" },
+      "description": "Generated export history metadata owned by uploader."
+    },
+    "/mappingTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/MappingTemplateRecord" },
+      "description": "Saved column mapping templates owned by user."
+    },
+    "/categoryRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/CategoryRuleRecord" },
+      "description": "Custom categorization rules owned by user."
+    },
+    "/geoDictionaries/{dictId}": {
+      "schema": { "$ref": "#/entities/GeoDictionaryRecord" },
+      "description": "User-approved geographic alias dictionaries."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettingRecord" },
+      "description": "Non-secret workspace settings owned by user."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Immutable PII-redacted workspace audit logs."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminEntry" },

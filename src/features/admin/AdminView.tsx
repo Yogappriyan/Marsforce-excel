@@ -1,13 +1,34 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { UserPlus } from 'lucide-react';
+import { AlertTriangle, Cloud, CloudUpload, Database, RefreshCw, UserPlus } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/client.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
-import type { UserRole } from '../../types/api.ts';
+import { useFirebase } from '../../contexts/FirebaseContext.tsx';
+import {
+  fetchFirestoreCollectionCounts,
+  syncAllDatabaseDataToFirestore,
+  type FirestoreCollectionCounts,
+} from '../../services/firestoreVault.ts';
+import type { UploadDTO, UserRole } from '../../types/api.ts';
+
+interface DbStatusResponse {
+  engineLabel: string;
+  isExternalPostgres: boolean;
+  storageDriver: string;
+  isVercel: boolean;
+  ephemeralWarning: boolean;
+  counts: Record<string, number>;
+}
 
 export function AdminView() {
   const { user, hasPermission } = useAuth();
-  const [tab, setTab] = useState<'users' | 'settings' | 'audit'>(
-    hasPermission('manage_users') ? 'users' : 'settings'
+  const {
+    firebaseUser,
+    isVaultConnected,
+    connectingGoogle,
+    connectGoogleBackup,
+  } = useFirebase();
+  const [tab, setTab] = useState<'users' | 'settings' | 'databases' | 'audit'>(
+    hasPermission('manage_users') ? 'users' : 'databases'
   );
 
   // Users
@@ -27,6 +48,12 @@ export function AdminView() {
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [auditActionFilter, setAuditActionFilter] = useState('');
 
+  // Databases & Firestore sync
+  const [dbStatus, setDbStatus] = useState<DbStatusResponse | null>(null);
+  const [firestoreCounts, setFirestoreCounts] = useState<FirestoreCollectionCounts | null>(null);
+  const [syncingFirestore, setSyncingFirestore] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
+
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -43,6 +70,15 @@ export function AdminView() {
         if (Number.isFinite(configuredMax) && configuredMax >= 1) {
           setMaxUploadMb(configuredMax);
         }
+      } else if (tab === 'databases') {
+        const statusRes = await apiRequest<DbStatusResponse>('/api/v1/settings/db-status');
+        setDbStatus(statusRes);
+        if (isVaultConnected && firebaseUser?.uid) {
+          const counts = await fetchFirestoreCollectionCounts(firebaseUser.uid);
+          setFirestoreCounts(counts);
+        } else {
+          setFirestoreCounts(null);
+        }
       } else if (tab === 'audit' && hasPermission('manage_settings')) {
         const qs = auditActionFilter ? `?action=${encodeURIComponent(auditActionFilter)}` : '';
         const res = await apiRequest<{ items: any[] }>(`/api/v1/audit${qs}`);
@@ -53,7 +89,32 @@ export function AdminView() {
     } finally {
       setLoadingTab(false);
     }
-  }, [tab, hasPermission, auditActionFilter]);
+  }, [tab, hasPermission, auditActionFilter, isVaultConnected, firebaseUser?.uid]);
+
+  const handleSyncAllDatabases = async () => {
+    if (!firebaseUser?.uid) return;
+    setErrMsg(null);
+    setMsg(null);
+    setSyncingFirestore(true);
+    try {
+      const uploadsRes = await apiRequest<{ items: UploadDTO[] }>('/api/v1/uploads?pageSize=100');
+      const summary = await syncAllDatabaseDataToFirestore(
+        firebaseUser.uid,
+        uploadsRes.items || [],
+        (label) => setSyncProgress(label)
+      );
+      const counts = await fetchFirestoreCollectionCounts(firebaseUser.uid);
+      setFirestoreCounts(counts);
+      setMsg(
+        `Synced all databases to Cloud Firestore: ${summary.uploadsSynced} upload(s), ${summary.cleanRecordsSynced.toLocaleString()} structured records, ${summary.exportsSynced} exports, ${summary.templatesSynced} templates, ${summary.rulesSynced} rules, ${summary.dictionariesSynced} geo dictionaries, ${summary.settingsSynced} settings, ${summary.auditLogsSynced} audit logs.`
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Firestore synchronization failed');
+    } finally {
+      setSyncingFirestore(false);
+      setSyncProgress(null);
+    }
+  };
 
   useEffect(() => {
     void loadData();
@@ -149,9 +210,20 @@ export function AdminView() {
               Users & Roles
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setTab('databases')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap shrink-0 ${
+              tab === 'databases'
+                ? 'bg-blue-600 text-white border-blue-600'
+                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            Databases
+          </button>
           {hasPermission('manage_settings') && (
             <>
-                <button
+              <button
                 type="button"
                 onClick={() => setTab('settings')}
                 className={`px-3.5 py-1.5 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap shrink-0 ${
@@ -358,6 +430,154 @@ export function AdminView() {
             </button>
           </div>
         </form>
+      )}
+
+      {/* Databases & Firestore Sync Tab */}
+      {tab === 'databases' && (
+        <div className="space-y-5">
+          {dbStatus?.ephemeralWarning && (
+            <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>
+                Running on ephemeral serverless local storage without an external DATABASE_URL. Configure PostgreSQL or connect Google Backup to persist all uploads and structured records in Cloud Firestore.
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* PostgreSQL / Local PGlite Backend Database Card */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-blue-600" />
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Primary SQL Database
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      {dbStatus
+                        ? `${dbStatus.engineLabel} · Storage: ${dbStatus.storageDriver}`
+                        : 'Loading database metadata...'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadData()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Refresh
+                </button>
+              </div>
+              <div className="p-4">
+                {loadingTab && !dbStatus ? (
+                  <div className="text-xs text-slate-500 py-4 text-center">Loading table counts...</div>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <th className="py-1.5 px-2 font-semibold">Table</th>
+                        <th className="py-1.5 px-2 font-semibold text-right">Rows</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {Object.entries(dbStatus?.counts || {}).map(([tableName, rowCount]) => (
+                        <tr key={tableName}>
+                          <td className="py-1.5 px-2 font-mono text-slate-700 dark:text-slate-300">{tableName}</td>
+                          <td className="py-1.5 px-2 text-right font-mono-tabular font-semibold">
+                            {Number(rowCount).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+
+            {/* Cloud Firestore Mirror Database Card */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Cloud className={`w-4 h-4 ${isVaultConnected ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Cloud Firestore Backup Database
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      {isVaultConnected
+                        ? `Connected as ${firebaseUser?.email}`
+                        : 'Connect Google Backup to mirror every database table in Firestore.'}
+                    </p>
+                  </div>
+                </div>
+                {isVaultConnected ? (
+                  <button
+                    type="button"
+                    disabled={syncingFirestore}
+                    onClick={() => void handleSyncAllDatabases()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    {syncingFirestore ? 'Syncing...' : 'Sync All to Firestore'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={connectingGoogle}
+                    onClick={() => void connectGoogleBackup()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:text-slate-900 text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    {connectingGoogle ? 'Connecting...' : 'Connect Google'}
+                  </button>
+                )}
+              </div>
+
+              <div className="p-4 flex-1 space-y-3">
+                {syncProgress && (
+                  <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-xs text-blue-800 dark:text-blue-200">
+                    {syncProgress}
+                  </div>
+                )}
+
+                {!isVaultConnected ? (
+                  <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Google Sign-In connects strictly to your Cloud Firestore vault to sync uploads, structured customer records, exports, templates, rules, geo dictionaries, settings, and audit logs.
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <th className="py-1.5 px-2 font-semibold">Firestore Collection</th>
+                        <th className="py-1.5 px-2 font-semibold text-right">Documents</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {[
+                        ['uploads (+ sheets, rowChunks, cleanRecordChunks)', firestoreCounts?.uploads ?? 0],
+                        ['exports', firestoreCounts?.exports ?? 0],
+                        ['mappingTemplates', firestoreCounts?.mappingTemplates ?? 0],
+                        ['categoryRules', firestoreCounts?.categoryRules ?? 0],
+                        ['geoDictionaries', firestoreCounts?.geoDictionaries ?? 0],
+                        ['settings', firestoreCounts?.settings ?? 0],
+                        ['auditLogs', firestoreCounts?.auditLogs ?? 0],
+                      ].map(([col, count]) => (
+                        <tr key={String(col)}>
+                          <td className="py-1.5 px-2 font-mono text-slate-700 dark:text-slate-300">{col}</td>
+                          <td className="py-1.5 px-2 text-right font-mono-tabular font-semibold">
+                            {Number(count).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Audit Logs Tab */}

@@ -1,8 +1,10 @@
 import {
   collection,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -11,6 +13,7 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
+import * as XLSX from 'xlsx';
 import { apiRequest } from '../api/client.ts';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import type { UploadDTO, UploadSheetDTO } from '../types/api.ts';
@@ -33,6 +36,27 @@ export interface VaultUploadRecord {
   updatedAt?: Timestamp | null;
 }
 
+export interface FirestoreCollectionCounts {
+  uploads: number;
+  exports: number;
+  mappingTemplates: number;
+  categoryRules: number;
+  geoDictionaries: number;
+  settings: number;
+  auditLogs: number;
+}
+
+export interface FullSyncSummary {
+  uploadsSynced: number;
+  cleanRecordsSynced: number;
+  exportsSynced: number;
+  templatesSynced: number;
+  rulesSynced: number;
+  dictionariesSynced: number;
+  settingsSynced: number;
+  auditLogsSynced: number;
+}
+
 interface BackupSheetPayload {
   sheetIndex: number;
   sheetName: string;
@@ -49,12 +73,89 @@ interface BackupPayloadResponse {
   sheets: BackupSheetPayload[];
 }
 
+interface CleanRecordsPayloadResponse {
+  total: number;
+  offset: number;
+  limit: number;
+  items: Array<{
+    id: string;
+    row_number: number;
+    area: string | null;
+    street_group: string | null;
+    full_name: string | null;
+    phone_display: string | null;
+    consumer_id: string | null;
+    city: string | null;
+    pin_code: string | null;
+    status: string;
+    overall_confidence: number | string;
+  }>;
+}
+
+interface SyncSnapshotResponse {
+  mappingTemplates: Array<{
+    id: string;
+    name: string;
+    description: string | null;
+    header_signature: string | null;
+    mappings: unknown;
+  }>;
+  categoryRules: Array<{
+    id: string;
+    name: string;
+    priority: number;
+    category_type: string;
+    category_value: string;
+    conditions: unknown;
+    is_active: boolean;
+  }>;
+  geoDictionaries: Array<{
+    id: string;
+    upload_id: string | null;
+    level: string;
+    parent_area: string | null;
+    alias_label: string;
+    canonical_label: string;
+    group_type: string | null;
+    is_approved: boolean;
+  }>;
+  exports: Array<{
+    id: string;
+    format: string;
+    export_mode: string | null;
+    filename: string;
+    status: string;
+    row_count: number | null;
+    file_size_bytes: number | null;
+    filters: Record<string, unknown> | null;
+  }>;
+  settings: Array<{
+    key: string;
+    value: unknown;
+    description: string | null;
+  }>;
+  auditLogs: Array<{
+    id: string;
+    actor_role: string | null;
+    action: string;
+    resource_type: string;
+    resource_id: string | null;
+    metadata: Record<string, unknown> | null;
+  }>;
+}
+
 const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 const MAX_ROWS_PER_CHUNK = 80;
 const MAX_CHUNK_BYTES = 450_000;
+const MAX_CLEAN_RECORDS_PER_CHUNK = 60;
+const textEncoder = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return textEncoder.encode(text).length;
+}
 
 function sanitizeDocId(rawId: string): string {
-  const clean = rawId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  const clean = String(rawId || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
   if (!clean || !VALID_ID_REGEX.test(clean)) {
     throw new Error('Invalid document identifier for Firestore Backup Vault.');
   }
@@ -70,6 +171,22 @@ function normalizeExtension(ext: string): '.xlsx' | '.xls' | '.csv' {
   const lower = ext.toLowerCase();
   if (lower === '.xlsx' || lower === '.xls' || lower === '.csv') return lower;
   return '.xlsx';
+}
+
+function normalizeFormat(fmt: string): 'XLSX' | 'CSV' | 'ZIP' {
+  const up = String(fmt || '').toUpperCase();
+  if (up === 'CSV') return 'CSV';
+  if (up === 'ZIP') return 'ZIP';
+  return 'XLSX';
+}
+
+function safeJsonStr(value: unknown, maxLen: number, fallback = '{}'): string {
+  try {
+    const raw = JSON.stringify(value ?? JSON.parse(fallback));
+    return raw.length <= maxLen ? raw : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function buildRowChunks(
@@ -99,7 +216,7 @@ function buildRowChunks(
       rowNumber: Math.max(1, Math.trunc(Number(row.rowNumber || 1))),
       cells: cleanCells,
     };
-    const rowBytes = JSON.stringify(cleanRow).length;
+    const rowBytes = utf8ByteLength(JSON.stringify(cleanRow));
 
     if (
       currentRows.length > 0 &&
@@ -130,31 +247,93 @@ function buildRowChunks(
   return chunks;
 }
 
-export async function backupUploadToFirestore(
-  ownerUid: string,
-  uploadId: string,
-  onProgress?: (label: string) => void
-): Promise<{
+async function parseBrowserFileToBackupSheets(
+  file: File,
+  serverSheets: UploadSheetDTO[]
+): Promise<BackupSheetPayload[]> {
+  const arrayBuffer = await file.arrayBuffer();
+  const workbook = XLSX.read(new Uint8Array(arrayBuffer), {
+    type: 'array',
+    cellDates: false,
+    raw: false,
+  });
+
+  const out: BackupSheetPayload[] = [];
+  for (let i = 0; i < workbook.SheetNames.length; i++) {
+    const wbSheetName = workbook.SheetNames[i];
+    const ws = workbook.Sheets[wbSheetName];
+    if (!ws) continue;
+
+    const matchedServer = serverSheets.find(
+      (s) => s.sheet_name === wbSheetName || s.sheet_index === out.length
+    );
+    const headerRowNum = Math.max(1, Number(matchedServer?.header_row_number || 1));
+
+    const aoa = XLSX.utils.sheet_to_json<Array<string | number | boolean | null>>(ws, {
+      header: 1,
+      defval: '',
+      blankrows: true,
+    });
+    if (aoa.length === 0) continue;
+
+    const headerIdx = Math.min(Math.max(0, headerRowNum - 1), aoa.length - 1);
+    const rawHeaders =
+      matchedServer?.headers && matchedServer.headers.length > 0
+        ? matchedServer.headers.map(String)
+        : (aoa[headerIdx] || []).map((cell, cIdx) => {
+            const label = String(cell ?? '').trim();
+            return label || `Column_${cIdx + 1}`;
+          });
+
+    const headers = rawHeaders.length > 0 ? rawHeaders : ['Column_1'];
+    const rows: Array<{ rowNumber: number; cells: Record<string, string> }> = [];
+    let seq = 0;
+
+    for (let r = headerIdx + 1; r < aoa.length; r++) {
+      const line = aoa[r] || [];
+      const hasAny = line.some((v) => String(v ?? '').trim().length > 0);
+      if (!hasAny) continue;
+      seq++;
+      const cleanCells: Record<string, string> = {};
+      for (let c = 0; c < headers.length; c++) {
+        const val = String(line[c] ?? '');
+        if (val !== '') {
+          cleanCells[headers[c]] = val;
+        }
+      }
+      rows.push({ rowNumber: seq, cells: cleanCells });
+    }
+
+    if (rows.length === 0 && aoa.length <= headerIdx + 1) continue;
+
+    out.push({
+      sheetIndex: out.length,
+      sheetName: String(matchedServer?.sheet_name || wbSheetName),
+      rowCount: rows.length,
+      physicalRowCount: aoa.length,
+      headerRowNumber: headerRowNum,
+      headers,
+      rows,
+    });
+  }
+
+  return out;
+}
+
+async function writeUploadSnapshotToFirestore(params: {
+  ownerUid: string;
+  upload: UploadDTO;
+  sheets: BackupSheetPayload[];
+  checksumVerified: boolean;
+  onProgress?: (label: string) => void;
+}): Promise<{
   uploadDocId: string;
   sheetCount: number;
   chunkCount: number;
   checksumVerified: boolean;
 }> {
-  if (!ownerUid) {
-    throw new Error('Connect Google Backup to sync uploads to Cloud Firestore Vault.');
-  }
-
-  const uploadDocId = sanitizeDocId(uploadId);
-  onProgress?.('Fetching full Excel/CSV sheets from workspace...');
-  const payload = await apiRequest<BackupPayloadResponse>(
-    `/api/v1/uploads/${uploadId}/backup-payload`
-  );
-
-  const sheets = payload.sheets.length > 0 ? payload.sheets : [];
-  if (sheets.length === 0) {
-    throw new Error('No worksheets found to back up.');
-  }
-
+  const { ownerUid, upload, sheets, checksumVerified, onProgress } = params;
+  const uploadDocId = sanitizeDocId(upload.id);
   const allSheetChunks = sheets.map((s) => ({
     sheet: s,
     chunks: buildRowChunks(s),
@@ -163,22 +342,22 @@ export async function backupUploadToFirestore(
 
   const uploadPath = `uploads/${uploadDocId}`;
   const uploadRef = doc(db, 'uploads', uploadDocId);
-  const sha = /^[a-f0-9]{64}$/.test(payload.upload.file_sha256 || '')
-    ? payload.upload.file_sha256
+  const sha = /^[a-f0-9]{64}$/.test(upload.file_sha256 || '')
+    ? upload.file_sha256
     : '0'.repeat(64);
 
   const uploadDocBody = {
     uploadId: uploadDocId,
     ownerUid,
-    originalFilename: sanitizeStr(payload.upload.original_filename, 200, 'workbook.xlsx'),
-    fileExtension: normalizeExtension(payload.upload.file_extension || '.xlsx'),
-    fileSizeBytes: Math.max(0, Math.min(210_000_000, Math.trunc(Number(payload.upload.file_size_bytes || 0)))),
+    originalFilename: sanitizeStr(upload.original_filename, 200, 'workbook.xlsx'),
+    fileExtension: normalizeExtension(upload.file_extension || '.xlsx'),
+    fileSizeBytes: Math.max(0, Math.min(210_000_000, Math.trunc(Number(upload.file_size_bytes || 0)))),
     fileSha256: sha,
-    detectedEncoding: sanitizeStr(payload.upload.detected_encoding || '', 32),
-    totalRows: Math.max(0, Math.min(250_000, Math.trunc(Number(payload.upload.total_rows || 0)))),
+    detectedEncoding: sanitizeStr(upload.detected_encoding || '', 32),
+    totalRows: Math.max(0, Math.min(250_000, Math.trunc(Number(upload.total_rows || 0)))),
     sheetCount: Math.max(1, Math.min(100, sheets.length)),
     chunkCount: Math.max(0, Math.min(5000, totalChunks)),
-    localStatus: sanitizeStr(payload.upload.status, 40, 'READY_TO_MAP'),
+    localStatus: sanitizeStr(upload.status, 40, 'READY_TO_MAP'),
     isArchived: false,
   };
 
@@ -209,7 +388,6 @@ export async function backupUploadToFirestore(
     handleFirestoreError(err, OperationType.WRITE, uploadPath);
   }
 
-  // Write sheet schemas
   for (const { sheet } of allSheetChunks) {
     const sheetDocId = sanitizeDocId(`sheet_${sheet.sheetIndex}`);
     const sheetPath = `uploads/${uploadDocId}/sheets/${sheetDocId}`;
@@ -251,7 +429,6 @@ export async function backupUploadToFirestore(
     }
   }
 
-  // Write immutable row chunks (only create missing chunks)
   const existingChunkIds = new Set<string>();
   const chunksColPath = `uploads/${uploadDocId}/rowChunks`;
   try {
@@ -294,8 +471,419 @@ export async function backupUploadToFirestore(
     uploadDocId,
     sheetCount: sheets.length,
     chunkCount: totalChunks,
-    checksumVerified: payload.checksumVerified,
+    checksumVerified,
   };
+}
+
+export async function backupUploadFromBrowserFile(
+  ownerUid: string,
+  upload: UploadDTO,
+  serverSheets: UploadSheetDTO[],
+  file: File,
+  onProgress?: (label: string) => void
+): Promise<{
+  uploadDocId: string;
+  sheetCount: number;
+  chunkCount: number;
+  checksumVerified: boolean;
+}> {
+  if (!ownerUid) {
+    throw new Error('Connect Google Backup to sync uploads to Cloud Firestore.');
+  }
+  onProgress?.(`Reading "${file.name}" directly for Cloud Firestore backup...`);
+  const parsedSheets = await parseBrowserFileToBackupSheets(file, serverSheets);
+  if (parsedSheets.length === 0) {
+    throw new Error('No worksheets found to back up to Firestore.');
+  }
+  return writeUploadSnapshotToFirestore({
+    ownerUid,
+    upload,
+    sheets: parsedSheets,
+    checksumVerified: true,
+    onProgress,
+  });
+}
+
+export async function backupUploadToFirestore(
+  ownerUid: string,
+  uploadId: string,
+  onProgress?: (label: string) => void
+): Promise<{
+  uploadDocId: string;
+  sheetCount: number;
+  chunkCount: number;
+  checksumVerified: boolean;
+}> {
+  if (!ownerUid) {
+    throw new Error('Connect Google Backup to sync uploads to Cloud Firestore.');
+  }
+
+  onProgress?.('Fetching full Excel/CSV sheets from workspace...');
+  const payload = await apiRequest<BackupPayloadResponse>(
+    `/api/v1/uploads/${uploadId}/backup-payload`
+  );
+
+  if (!payload.sheets || payload.sheets.length === 0) {
+    throw new Error('No worksheets found to back up.');
+  }
+
+  return writeUploadSnapshotToFirestore({
+    ownerUid,
+    upload: payload.upload,
+    sheets: payload.sheets,
+    checksumVerified: payload.checksumVerified,
+    onProgress,
+  });
+}
+
+export async function backupCleanRecordsToFirestore(
+  ownerUid: string,
+  uploadId: string,
+  onProgress?: (label: string) => void
+): Promise<number> {
+  if (!ownerUid) return 0;
+  const uploadDocId = sanitizeDocId(uploadId);
+
+  let offset = 0;
+  const pageLimit = 1000;
+  let totalSaved = 0;
+  let chunkIndex = 0;
+
+  while (true) {
+    const res = await apiRequest<CleanRecordsPayloadResponse>(
+      `/api/v1/uploads/${uploadId}/clean-records-payload?limit=${pageLimit}&offset=${offset}`
+    );
+    const items = res.items || [];
+    if (items.length === 0) break;
+
+    for (let i = 0; i < items.length; i += MAX_CLEAN_RECORDS_PER_CHUNK) {
+      const slice = items.slice(i, i + MAX_CLEAN_RECORDS_PER_CHUNK).map((r) => ({
+        id: sanitizeStr(r.id, 128, `r_${r.row_number}`),
+        rowNumber: Math.max(1, Math.trunc(Number(r.row_number || 1))),
+        area: sanitizeStr(r.area || '', 160),
+        streetGroup: sanitizeStr(r.street_group || '', 200),
+        fullName: sanitizeStr(r.full_name || '', 200),
+        phoneDisplay: sanitizeStr(r.phone_display || '', 64),
+        consumerId: sanitizeStr(r.consumer_id || '', 80),
+        city: sanitizeStr(r.city || '', 120),
+        pinCode: sanitizeStr(r.pin_code || '', 20),
+        status: sanitizeStr(r.status || 'PROCESSED', 40),
+        confidence: Number(r.overall_confidence ?? 0) || 0,
+      }));
+
+      const chunkId = sanitizeDocId(`cr_${chunkIndex}`);
+      const chunkPath = `uploads/${uploadDocId}/cleanRecordChunks/${chunkId}`;
+      const chunkRef = doc(db, 'uploads', uploadDocId, 'cleanRecordChunks', chunkId);
+
+      onProgress?.(`Syncing structured records (${totalSaved + slice.length}/${res.total})...`);
+      try {
+        const existingSnap = await getDoc(chunkRef);
+        if (!existingSnap.exists()) {
+          await setDoc(chunkRef, {
+            uploadId: uploadDocId,
+            ownerUid,
+            chunkIndex,
+            recordCount: slice.length,
+            records: slice,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(chunkRef, {
+            recordCount: slice.length,
+            records: slice,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, chunkPath);
+      }
+
+      chunkIndex++;
+      totalSaved += slice.length;
+    }
+
+    offset += items.length;
+    if (offset >= res.total || items.length < pageLimit) break;
+  }
+
+  return totalSaved;
+}
+
+export async function syncWorkspaceSnapshotToFirestore(
+  ownerUid: string,
+  onProgress?: (label: string) => void
+): Promise<Omit<FullSyncSummary, 'uploadsSynced' | 'cleanRecordsSynced'>> {
+  if (!ownerUid) {
+    throw new Error('Connect Google Backup to sync workspace databases to Firestore.');
+  }
+
+  onProgress?.('Fetching templates, rules, dictionaries, exports, settings, and audit logs...');
+  const snap = await apiRequest<SyncSnapshotResponse>('/api/v1/settings/sync-snapshot');
+
+  let exportsSynced = 0;
+  for (const e of snap.exports || []) {
+    const id = sanitizeDocId(e.id);
+    const ref = doc(db, 'exports', id);
+    const uploadId = sanitizeStr(String(e.filters?.uploadId || ''), 128);
+    const body = {
+      exportId: id,
+      ownerUid,
+      uploadId,
+      filename: sanitizeStr(e.filename, 220, 'export.xlsx'),
+      exportMode: sanitizeStr(e.export_mode || 'SINGLE_XLSX', 40),
+      format: normalizeFormat(e.format),
+      status: sanitizeStr(e.status || 'COMPLETED', 40),
+      rowCount: Math.max(0, Math.min(500_000, Math.trunc(Number(e.row_count || 0)))),
+      fileSizeBytes: Math.max(0, Math.min(500_000_000, Math.trunc(Number(e.file_size_bytes || 0)))),
+    };
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, { ...body, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      } else {
+        await updateDoc(ref, {
+          status: body.status,
+          rowCount: body.rowCount,
+          fileSizeBytes: body.fileSizeBytes,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      exportsSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `exports/${id}`);
+    }
+  }
+
+  let templatesSynced = 0;
+  for (const t of snap.mappingTemplates || []) {
+    const id = sanitizeDocId(t.id);
+    const ref = doc(db, 'mappingTemplates', id);
+    const body = {
+      templateId: id,
+      ownerUid,
+      name: sanitizeStr(t.name, 160, 'Template'),
+      description: sanitizeStr(t.description || '', 400),
+      headerSignature: sanitizeStr(t.header_signature || '', 128),
+      mappingsJson: safeJsonStr(t.mappings, 32000, '[]'),
+    };
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, { ...body, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      } else {
+        await updateDoc(ref, {
+          name: body.name,
+          description: body.description,
+          headerSignature: body.headerSignature,
+          mappingsJson: body.mappingsJson,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      templatesSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `mappingTemplates/${id}`);
+    }
+  }
+
+  let rulesSynced = 0;
+  for (const r of snap.categoryRules || []) {
+    const id = sanitizeDocId(r.id);
+    const ref = doc(db, 'categoryRules', id);
+    const body = {
+      ruleId: id,
+      ownerUid,
+      name: sanitizeStr(r.name, 160, 'Rule'),
+      priority: Math.max(0, Math.min(10000, Math.trunc(Number(r.priority || 0)))),
+      categoryType: sanitizeStr(r.category_type, 80, 'SEGMENT'),
+      categoryValue: sanitizeStr(r.category_value, 160, 'General'),
+      conditionsJson: safeJsonStr(r.conditions, 16000, '{}'),
+      isActive: Boolean(r.is_active),
+    };
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, { ...body, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      } else {
+        await updateDoc(ref, {
+          name: body.name,
+          priority: body.priority,
+          categoryType: body.categoryType,
+          categoryValue: body.categoryValue,
+          conditionsJson: body.conditionsJson,
+          isActive: body.isActive,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      rulesSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `categoryRules/${id}`);
+    }
+  }
+
+  let dictionariesSynced = 0;
+  for (const d of snap.geoDictionaries || []) {
+    const id = sanitizeDocId(d.id);
+    const ref = doc(db, 'geoDictionaries', id);
+    const body = {
+      dictId: id,
+      ownerUid,
+      uploadId: sanitizeStr(d.upload_id || '', 128),
+      level: sanitizeStr(d.level, 40, 'STREET_GROUP'),
+      parentArea: sanitizeStr(d.parent_area || '', 160),
+      aliasLabel: sanitizeStr(d.alias_label, 200, 'alias'),
+      canonicalLabel: sanitizeStr(d.canonical_label, 200, 'canonical'),
+      groupType: sanitizeStr(d.group_type || '', 60),
+      isApproved: Boolean(d.is_approved),
+    };
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, { ...body, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      } else {
+        await updateDoc(ref, {
+          canonicalLabel: body.canonicalLabel,
+          groupType: body.groupType,
+          isApproved: body.isApproved,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      dictionariesSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `geoDictionaries/${id}`);
+    }
+  }
+
+  let settingsSynced = 0;
+  for (const s of snap.settings || []) {
+    const id = sanitizeDocId(s.key);
+    const ref = doc(db, 'settings', id);
+    const body = {
+      settingKey: sanitizeStr(s.key, 120, id),
+      ownerUid,
+      valueJson: safeJsonStr(s.value, 4000, 'null'),
+      description: sanitizeStr(s.description || '', 300),
+    };
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, { ...body, updatedAt: serverTimestamp() });
+      } else {
+        await updateDoc(ref, {
+          valueJson: body.valueJson,
+          description: body.description,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      settingsSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `settings/${id}`);
+    }
+  }
+
+  let auditLogsSynced = 0;
+  for (const a of snap.auditLogs || []) {
+    const id = sanitizeDocId(a.id);
+    const ref = doc(db, 'auditLogs', id);
+    try {
+      const existing = await getDoc(ref);
+      if (existing.exists()) continue;
+      await setDoc(ref, {
+        logId: id,
+        ownerUid,
+        actorRole: sanitizeStr(a.actor_role || '', 40),
+        action: sanitizeStr(a.action, 100, 'EVENT'),
+        resourceType: sanitizeStr(a.resource_type, 60, 'system'),
+        resourceId: sanitizeStr(a.resource_id || '', 128),
+        metadataJson: safeJsonStr(a.metadata, 8000, '{}'),
+        createdAt: serverTimestamp(),
+      });
+      auditLogsSynced++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `auditLogs/${id}`);
+    }
+  }
+
+  return {
+    exportsSynced,
+    templatesSynced,
+    rulesSynced,
+    dictionariesSynced,
+    settingsSynced,
+    auditLogsSynced,
+  };
+}
+
+export async function syncAllDatabaseDataToFirestore(
+  ownerUid: string,
+  uploads: UploadDTO[],
+  onProgress?: (label: string) => void
+): Promise<FullSyncSummary> {
+  if (!ownerUid) {
+    throw new Error('Connect Google Backup to synchronize all databases to Cloud Firestore.');
+  }
+
+  let uploadsSynced = 0;
+  let cleanRecordsSynced = 0;
+
+  for (const u of uploads) {
+    try {
+      onProgress?.(`Backing up "${u.original_filename}" (${uploadsSynced + 1}/${uploads.length})...`);
+      await backupUploadToFirestore(ownerUid, u.id, onProgress);
+      uploadsSynced++;
+      if (u.status === 'PROCESSED') {
+        cleanRecordsSynced += await backupCleanRecordsToFirestore(ownerUid, u.id, onProgress);
+      }
+    } catch (err) {
+      console.warn('[Firestore Full Sync] Upload skipped:', u.original_filename, err);
+    }
+  }
+
+  const metaCounts = await syncWorkspaceSnapshotToFirestore(ownerUid, onProgress);
+
+  return {
+    uploadsSynced,
+    cleanRecordsSynced,
+    ...metaCounts,
+  };
+}
+
+export async function fetchFirestoreCollectionCounts(
+  ownerUid: string
+): Promise<FirestoreCollectionCounts> {
+  const names: Array<keyof FirestoreCollectionCounts> = [
+    'uploads',
+    'exports',
+    'mappingTemplates',
+    'categoryRules',
+    'geoDictionaries',
+    'settings',
+    'auditLogs',
+  ];
+  const counts: FirestoreCollectionCounts = {
+    uploads: 0,
+    exports: 0,
+    mappingTemplates: 0,
+    categoryRules: 0,
+    geoDictionaries: 0,
+    settings: 0,
+    auditLogs: 0,
+  };
+  if (!auth.currentUser || auth.currentUser.uid !== ownerUid) return counts;
+
+  await Promise.all(
+    names.map(async (colName) => {
+      try {
+        const q = query(collection(db, colName), where('ownerUid', '==', ownerUid));
+        const agg = await getCountFromServer(q);
+        counts[colName] = agg.data().count;
+      } catch {
+        counts[colName] = 0;
+      }
+    })
+  );
+
+  return counts;
 }
 
 export function subscribeToVaultUploads(
@@ -306,7 +894,7 @@ export function subscribeToVaultUploads(
   if (!auth.currentUser || auth.currentUser.uid !== ownerUid) {
     return () => {};
   }
-  const q = query(collection(db, 'uploads'), where('ownerUid', '==', ownerUid));
+  const q = query(collection(db, 'uploads'), where('ownerUid', '==', ownerUid), limit(100));
   return onSnapshot(
     q,
     (snapshot) => {

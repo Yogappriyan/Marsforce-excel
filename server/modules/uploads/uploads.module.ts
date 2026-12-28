@@ -15,6 +15,7 @@ import {
   type AuthenticatedRequest,
 } from '../../middleware/security.ts';
 import { emitAuditLog } from '../audit/audit.module.ts';
+import { detectColumnsDeterministic } from '../processing/cleaning.engine.ts';
 import { settingsService } from '../settings/settings.module.ts';
 import { FileValidationError, inspectUploadedFile, streamPhysicalSheetRows } from './fileParser.ts';
 
@@ -122,6 +123,9 @@ export class UploadsRepository {
       const upload = upRes.rows[0];
       const insertedSheets = [];
 
+      const defaultSelectedIndex =
+        params.sheets.find((s) => s.rowCount > 0)?.sheetIndex ?? params.sheets[0]?.sheetIndex ?? 0;
+
       for (const s of params.sheets) {
         const sRes = await tx.query(
           `INSERT INTO upload_sheets (
@@ -139,7 +143,7 @@ export class UploadsRepository {
             s.columnCount,
             JSON.stringify(s.headers),
             JSON.stringify(s.previewRows),
-            s.sheetIndex === 0,
+            s.sheetIndex === defaultSelectedIndex,
             JSON.stringify(s.headers),
           ]
         );
@@ -346,7 +350,8 @@ export function createUploadsRouter() {
         }
 
         const storage = getStorageAdapter();
-        const storageKey = `uploads/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}_${safeOriginalName}`;
+        const keySafeName = safeOriginalName.replace(/\s+/g, '_');
+        const storageKey = `uploads/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}_${keySafeName}`;
         await storage.putObject(storageKey, req.file.buffer, req.file.mimetype || 'application/octet-stream');
 
         const created = await repo.createUploadWithSheets({
@@ -379,9 +384,22 @@ export function createUploadsRouter() {
           },
         });
 
+        const primarySheet = created.sheets.find((s) => s.is_selected) || created.sheets[0] || null;
+        const autoMappings = primarySheet
+          ? detectColumnsDeterministic(primarySheet.headers || [], primarySheet.preview_rows || []).map((m) => ({
+              sourceIndex: m.sourceIndex,
+              sourceColumn: m.sourceColumn,
+              targetField: m.targetField,
+              confidence: m.confidence,
+              detectionSource: 'RULE' as const,
+              reason: m.reason,
+            }))
+          : [];
+
         res.status(201).json({
           upload: sanitizeUploadDto(created.upload),
           sheets: created.sheets,
+          autoMappings,
         });
       } catch (err) {
         next(err);
@@ -580,6 +598,42 @@ export function createUploadsRouter() {
     }
   });
 
+  router.get('/:id/clean-records-payload', requirePermission('view'), validateUuidParams('id'), async (req, res, next) => {
+    try {
+      const uploadId = String(req.params.id);
+      const db = getDb();
+      const upCheck = await db.query<{ id: string }>(
+        'SELECT id FROM uploads WHERE id = $1 AND deleted_at IS NULL LIMIT 1',
+        [uploadId]
+      );
+      if (!upCheck.rows[0]) {
+        return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Upload not found.' } });
+      }
+      const limit = Math.min(5000, Math.max(1, Number(req.query.limit || 2000)));
+      const offset = Math.max(0, Number(req.query.offset || 0));
+      const countRes = await db.query<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM clean_records WHERE upload_id = $1 AND deleted_at IS NULL',
+        [uploadId]
+      );
+      const total = Number(countRes.rows[0]?.cnt || 0);
+      const rowsRes = await db.query(
+        `SELECT id, upload_id, original_row_number AS row_number, consumer_id, distributor_id, full_name,
+                street, sub_area, area, street_group, group_type, city, district,
+                state, pin_code, phone_e164, phone_display, status,
+                geographic_review_status, overall_confidence, original_sheet_name,
+                original_row_number, issues
+         FROM clean_records
+         WHERE upload_id = $1 AND deleted_at IS NULL
+         ORDER BY original_row_number ASC NULLS LAST, id ASC
+         LIMIT $2 OFFSET $3`,
+        [uploadId, limit, offset]
+      );
+      res.json({ total, offset, limit, items: rowsRes.rows });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post(
     '/restore-from-vault',
     requirePermission('upload'),
@@ -618,7 +672,8 @@ export function createUploadsRouter() {
 
         const inspection = await inspectUploadedFile(restoredFilename, buffer);
         const storage = getStorageAdapter();
-        const storageKey = `uploads/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}_${restoredFilename}`;
+        const keySafeName = restoredFilename.replace(/\s+/g, '_');
+        const storageKey = `uploads/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}_${keySafeName}`;
         await storage.putObject(
           storageKey,
           buffer,
@@ -655,9 +710,22 @@ export function createUploadsRouter() {
           },
         });
 
+        const primarySheet = created.sheets.find((s) => s.is_selected) || created.sheets[0] || null;
+        const autoMappings = primarySheet
+          ? detectColumnsDeterministic(primarySheet.headers || [], primarySheet.preview_rows || []).map((m) => ({
+              sourceIndex: m.sourceIndex,
+              sourceColumn: m.sourceColumn,
+              targetField: m.targetField,
+              confidence: m.confidence,
+              detectionSource: 'RULE' as const,
+              reason: m.reason,
+            }))
+          : [];
+
         res.status(201).json({
           upload: sanitizeUploadDto(created.upload),
           sheets: created.sheets,
+          autoMappings,
         });
       } catch (err) {
         next(err);
