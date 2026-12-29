@@ -15,7 +15,7 @@ export function MarsforceLogo({ size = 34, className = '' }: MarsforceLogoProps)
     >
       {!failed ? (
         <img
-          src="/src/assets/images/mfl.jpg"
+          src="/src/assets/images/Logo.png"
           alt="MARSFORCE logo"
           width={size}
           height={size}
